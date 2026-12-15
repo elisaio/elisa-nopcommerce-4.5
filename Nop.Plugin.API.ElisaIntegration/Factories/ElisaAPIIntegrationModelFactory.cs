@@ -357,10 +357,23 @@ namespace Nop.Plugin.API.ElisaIntegration.Factories
 
                     var currentCustomer = await _workContext.GetCurrentCustomerAsync();
                     var currentStore = _storeContext.GetCurrentStore();
+
+                    async Task RollbackCartAsync()
+                    {
+                        await _customCartService.DeleteCustomCartAsync(customCart);
+                        await _customCartService.DeleteCustomCartItemsAsync(cartItems);
+
+                        var partialCart = (await _shoppingCartService.GetShoppingCartAsync(currentCustomer, ShoppingCartType.ShoppingCart, currentStore.Id)).ToList();
+                        foreach (var partialItem in partialCart)
+                            await _shoppingCartService.DeleteShoppingCartItemAsync(partialItem);
+
+                        _httpContextAccessor.HttpContext.Session.Remove(ElisaPluginDefaults.ElisaCartId);
+                    }
+
                     //●	Delete all current products in the customer basket, if any
-                    var cart = await _shoppingCartService.GetShoppingCartAsync(currentCustomer, ShoppingCartType.ShoppingCart, currentStore.Id);
-                    cart.ForEach(async x => await _shoppingCartService.DeleteShoppingCartItemAsync(x));
-                    //cart.Clear();
+                    var existingCart = (await _shoppingCartService.GetShoppingCartAsync(currentCustomer, ShoppingCartType.ShoppingCart, currentStore.Id)).ToList();
+                    foreach (var existingItem in existingCart)
+                        await _shoppingCartService.DeleteShoppingCartItemAsync(existingItem);
 
                     foreach (var item in cartItems)
                     {
@@ -373,8 +386,18 @@ namespace Nop.Plugin.API.ElisaIntegration.Factories
                             if (item.ParentProductId > 0)
                             {
                                 var productAttributeCombination = (from pac in _productAttributeCombinationRepository.Table
-                                                                   where !string.IsNullOrEmpty(item.AttributeXML) ? pac.AttributesXml == item.AttributeXML : pac.Id == item.ProductId
+                                                                   where pac.ProductId == product.Id &&
+                                                                         (!string.IsNullOrEmpty(item.AttributeXML) ? pac.AttributesXml == item.AttributeXML : pac.Id == item.ProductId)
                                                                    select pac).FirstOrDefault();
+                                if (productAttributeCombination == null)
+                                {
+                                    await RollbackCartAsync();
+                                    response.IsSuccess = false;
+                                    await _logger.ErrorAsync($"Elisa cart {elisaReferenceId}: no attribute combination found for product {product.Id} (combination {item.ProductId})");
+                                    response.Errors.Add(new Error { Message = "Product variant not found...!" });
+                                    response.Data = product;
+                                    break;
+                                }
                                 attrXml = productAttributeCombination.AttributesXml;
                             }
 
@@ -389,21 +412,13 @@ namespace Nop.Plugin.API.ElisaIntegration.Factories
 
                             if (addToCartWarnings.Any())
                             {
-                                //remove custom cart
-                                await _customCartService.DeleteCustomCartAsync(customCart);
-
-                                //remove custom cart items
-                                await _customCartService.DeleteCustomCartItemsAsync(cartItems);
-
-                                //remove items from shopping cart item table if any
-                                var partialCart = await _shoppingCartService.GetShoppingCartAsync(currentCustomer, ShoppingCartType.ShoppingCart, currentStore.Id);
-                                partialCart.ForEach(async x => await _sciRepository.DeleteAsync(x));
-
-                                //await _staticCacheManager.ClearAsync();
-
+                                await RollbackCartAsync();
                                 response.IsSuccess = false;
-                                addToCartWarnings.ForEach(async x => await _logger.ErrorAsync(x));
-                                addToCartWarnings.ForEach(x => response.Errors.Add(new Error { Message = x }));
+                                foreach (var warning in addToCartWarnings)
+                                {
+                                    await _logger.ErrorAsync(warning);
+                                    response.Errors.Add(new Error { Message = warning });
+                                }
                                 response.Data = product;
 
                                 break;
@@ -419,6 +434,7 @@ namespace Nop.Plugin.API.ElisaIntegration.Factories
                         }
                         else
                         {
+                            await RollbackCartAsync();
                             response.IsSuccess = false;
                             await _logger.ErrorAsync("Product not found...!");
                             response.Errors.Add(new Error { Message = "Product not found...!" });
