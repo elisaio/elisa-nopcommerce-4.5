@@ -66,8 +66,7 @@ namespace Nop.Plugin.API.ElisaIntegration.Controllers
                 {
                     response.IsSuccess = false;
                     response.Errors.Add(new APIResponseDto.Error { Message = "Plugin not found...!" });
-
-
+                    return NotFound(response);
                 }
 
                 response.IsSuccess = true;
